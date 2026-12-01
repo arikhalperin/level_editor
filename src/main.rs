@@ -49,6 +49,9 @@ mod debug_export;
 mod undo;
 use undo::Snapshot;
 
+mod selection;
+use selection::{box_hits, select_all_requested, Selection, SelectionBox};
+
 mod ai_client;
 
 mod traversal;
@@ -141,8 +144,23 @@ struct EditorState {
     /// With `scroll_offset` it gives the visible world region, whose centre is where
     /// play starts the character. `None` until the first frame has been laid out.
     canvas_rect: Option<egui::Rect>,
-    selected_entity: Option<usize>,
+    /// The selected entities. Never saved with the level.
+    selection: Selection,
+    /// True from a Select-tool press on a selected entity until release: the whole
+    /// selection follows the pointer.
     dragging_entity: bool,
+    /// Screen position of the pointer at the last entity-drag step.
+    entity_drag_last: Option<Pos2>,
+    /// Whether the current entity drag has moved anything yet.
+    drag_moved: bool,
+    /// The level as it was when the current entity drag began. Pushed onto the undo
+    /// stack at release if anything moved, so one undo puts the whole group back.
+    drag_snapshot: Option<Snapshot>,
+    /// The selection box being drawn by a Select-tool drag on empty canvas.
+    selection_box: Option<SelectionBox>,
+    /// Set on the frame a selection box finishes, so a release that egui still calls a
+    /// click (under 6 px) is not also handled as a click on empty canvas.
+    suppress_canvas_click: bool,
     last_click_time: Option<f64>,
     last_click_pos: Option<Pos2>,
     editing_polygon_entity: Option<usize>,
@@ -247,8 +265,13 @@ impl Default for EditorState {
             scroll: ScrollModel::default(),
             scroll_offset: Vec2::ZERO,
             canvas_rect: None,
-            selected_entity: None,
+            selection: Selection::new(),
             dragging_entity: false,
+            entity_drag_last: None,
+            drag_moved: false,
+            drag_snapshot: None,
+            selection_box: None,
+            suppress_canvas_click: false,
             last_click_time: None,
             last_click_pos: None,
             editing_polygon_entity: None,
@@ -375,20 +398,23 @@ impl EditorState {
     
     // ── Blocker patterns ─────────────────────────────────────────────────────
 
-    /// True when there is a polygon to put a pattern on: one is selected, and play mode
+    /// True when there is a polygon to put a pattern on: exactly one entity is selected and
+    /// it is a polygon, and play mode
     /// is not running (play never edits the level). Drives both `Level` menu items and
     /// the gallery's thumbnails, so they cannot disagree about when they are available.
     fn can_set_pattern(&self) -> bool {
         self.play.is_none()
             && self
-                .selected_entity
+                .selection
+                .only()
                 .and_then(|idx| self.entities.get(idx))
                 .is_some_and(|e| e.as_polygon().is_some())
     }
 
-    /// The pattern on the selected polygon, if it is a polygon and has one.
+    /// The pattern on the selected polygon, if exactly one polygon is selected and has one.
     fn selected_pattern(&self) -> Option<&str> {
-        self.selected_entity
+        self.selection
+            .only()
             .and_then(|idx| self.entities.get(idx))
             .and_then(|e| e.as_polygon())
             .and_then(|p| p.pattern.as_deref())
@@ -400,7 +426,7 @@ impl EditorState {
         if !self.can_set_pattern() {
             return;
         }
-        let Some(idx) = self.selected_entity else { return };
+        let Some(idx) = self.selection.only() else { return };
         self.save_state();
         if let Some(Entity::Polygon(polygon)) = self.entities.get_mut(idx) {
             polygon.pattern = pattern.clone();
@@ -677,7 +703,9 @@ impl EditorState {
         self.level_spawn = blank.level_spawn;
         self.level_exit = blank.level_exit;
         self.last_click_pos = None;
-        self.selected_entity = blank.selected_entity;
+        self.selection = blank.selection;
+        self.selection_box = None;
+        self.drag_snapshot = None;
         self.editing_polygon_entity = blank.editing_polygon_entity;
         self.editing_polygon_point = blank.editing_polygon_point;
         self.dragging_entity = false;
@@ -776,7 +804,7 @@ impl EditorState {
         // A generated level has never been saved anywhere, so the next Save asks where to
         // put it rather than overwriting whatever was open before.
         self.last_level_path = None;
-        self.selected_entity = None;
+        self.selection.clear();
         self.editing_polygon_entity = None;
         self.editing_polygon_point = None;
         self.drawing_polygon = None;
@@ -857,9 +885,175 @@ impl EditorState {
         self.last_level_path = snapshot.last_level_path;
     }
 
-    fn save_state(&mut self) {
-        // Save current state to undo stack
-        self.undo_stack.push(self.snapshot());
+    /// Select every entity in the level. Leaves polygon edit mode, but keeps the current
+    /// tool and any polygon or rope in progress. Inert while playing or in the size dialog.
+    fn select_all(&mut self) {
+        if !self.can_change_selection() {
+            return;
+        }
+        self.selection = Selection::all(self.entities.len());
+        self.editing_polygon_entity = None;
+        self.editing_polygon_point = None;
+        self.dragging_polygon_point = false;
+        trace!("select_all count={}", self.selection.len());
+    }
+
+    /// Clear the selection and leave polygon edit mode, as a click on empty canvas does.
+    fn deselect_all(&mut self) {
+        if !self.can_change_selection() {
+            return;
+        }
+        self.selection.clear();
+        self.editing_polygon_entity = None;
+        self.editing_polygon_point = None;
+        self.dragging_polygon_point = false;
+        trace!("deselect_all");
+    }
+
+    /// Select All and Deselect All are editor commands: off while playing or while the
+    /// Level Size dialog is open.
+    fn can_change_selection(&self) -> bool {
+        self.play.is_none() && self.size_dialog.is_none()
+    }
+
+    /// Why Select All / Deselect All are greyed out, for their hover text.
+    fn selection_blocked_reason(&self) -> &'static str {
+        if self.play.is_some() {
+            "Stop play mode first"
+        } else {
+            "Close the Level Size dialog first"
+        }
+    }
+
+    /// The top-most entity at world point `world`, if any.
+    fn entity_at(&self, world: Pos2) -> Option<usize> {
+        self.entities.iter().rposition(|e| e.contains_point(world))
+    }
+
+    /// Whether a press at screen `pos` starts a Select-tool gesture on the canvas: the
+    /// Select tool is active, nothing is playing, no polygon is in vertex-edit mode (its
+    /// clicks keep their vertex meaning), and the press is not on the toolbox or any UI.
+    fn select_press_reaches_canvas(&self, ctx: &egui::Context, pos: Pos2) -> bool {
+        let on_toolbox = self
+            .toolbox_layout
+            .as_ref()
+            .is_some_and(|layout| get_toolbox_rect(layout, self.toolbox_pos).contains(pos));
+        self.play.is_none()
+            && self.tool == Tool::Select
+            && self.editing_polygon_entity.is_none()
+            && !self.dragging_toolbox
+            && !on_toolbox
+            && !self.pointer_over_ui(ctx, pos)
+    }
+
+    /// The Select tool's press-and-drag gesture, run once a frame before the canvas
+    /// handles clicks. A plain press on an entity grabs the selection (just that entity
+    /// unless it is already part of the selection) and drags it all together, as one
+    /// undo step, once the pointer is `BOX_MIN_DRAG` px from the press (so a click never
+    /// nudges anything). A press on empty canvas draws a selection box; once it has moved
+    /// `BOX_MIN_DRAG` px its release selects what it touches. `additive` is Shift or
+    /// ⌘/Ctrl held. Modifier clicks on entities are left to the click handler.
+    fn handle_select_pointer(&mut self, ctx: &egui::Context, pointer: &egui::PointerState, additive: bool) {
+        self.suppress_canvas_click = false;
+        let pos = pointer.interact_pos();
+
+        if pointer.primary_pressed() {
+            if let Some(pos) = pos.filter(|&p| self.select_press_reaches_canvas(ctx, p)) {
+                let world = pos + self.scroll_offset;
+                match self.entity_at(world) {
+                    Some(idx) if !additive => {
+                        if !self.selection.contains(idx) {
+                            self.selection = Selection::single(idx);
+                        }
+                        self.dragging_entity = true;
+                        self.entity_drag_last = Some(pos);
+                        self.drag_moved = false;
+                        self.drag_snapshot = Some(self.snapshot());
+                        trace!("entity_drag_start idx={} selected={}", idx, self.selection.len());
+                    }
+                    // Toggled by the click on release; there is nothing to grab.
+                    Some(_) => {}
+                    None => {
+                        self.selection_box = Some(SelectionBox::new(world, additive));
+                        trace!("selection_box_start world={:?} additive={}", world, additive);
+                    }
+                }
+            }
+        }
+
+        // The release frame carries the pointer's final position, so it is a step too.
+        let tracking = pointer.primary_down() || pointer.primary_released();
+        if let (true, Some(pos)) = (tracking, pos) {
+            if self.dragging_entity && self.play.is_none() {
+                if let Some(last) = self.entity_drag_last {
+                    // Until the pointer leaves the dead zone around the press, `last` is
+                    // still the press point: a click's wobble moves nothing, and the first
+                    // real step catches up the whole distance.
+                    let delta = if self.drag_moved || selection::is_box_drag(last, pos) {
+                        pos - last
+                    } else {
+                        Vec2::ZERO
+                    };
+                    if delta != Vec2::ZERO {
+                        for idx in self.selection.iter() {
+                            if let Some(entity) = self.entities.get_mut(idx) {
+                                entity.translate(delta);
+                            }
+                        }
+                        self.drag_moved = true;
+                        self.entity_drag_last = Some(pos);
+                        trace!("entity_drag_update count={} delta={:?}", self.selection.len(), delta);
+                    }
+                }
+            }
+            if let Some(selection_box) = &mut self.selection_box {
+                // World space, so the box stays anchored while the view scrolls under it.
+                selection_box.current = pos + self.scroll_offset;
+            }
+        }
+
+        if pointer.primary_released() {
+            if self.dragging_entity {
+                trace!("entity_drag_end moved={}", self.drag_moved);
+                let snapshot = self.drag_snapshot.take();
+                let moved = self.drag_moved;
+                self.dragging_entity = false;
+                self.entity_drag_last = None;
+                self.drag_moved = false;
+                if let (Some(snapshot), true) = (snapshot, moved) {
+                    self.push_undo(snapshot);
+                }
+            }
+            if let Some(selection_box) = self.selection_box.take() {
+                if selection_box.is_drag() {
+                    let hits = box_hits(&self.entities, selection_box.rect());
+                    self.selection.apply_box(hits, selection_box.additive);
+                    // A short box can still be a click to egui; it must not also deselect.
+                    self.suppress_canvas_click = true;
+                    trace!("selection_box_end selected={}", self.selection.len());
+                }
+            }
+        }
+    }
+
+    /// Stop any Select-tool gesture without finishing it, as starting play does. A drag
+    /// that already moved something keeps that move as one undo step; a selection box is
+    /// dropped without changing the selection.
+    fn end_select_gesture(&mut self) {
+        if let Some(snapshot) = self.drag_snapshot.take() {
+            if self.drag_moved {
+                self.push_undo(snapshot);
+            }
+        }
+        self.dragging_entity = false;
+        self.entity_drag_last = None;
+        self.drag_moved = false;
+        self.selection_box = None;
+    }
+
+    /// Push `snapshot` as one undoable step.
+    fn push_undo(&mut self, snapshot: Snapshot) {
+        self.undo_stack.push(snapshot);
         // Limit undo stack size to prevent memory issues
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
@@ -867,6 +1061,12 @@ impl EditorState {
         // Clear redo stack when new action is performed
         self.redo_stack.clear();
         trace!("state_saved undo_stack_size={}", self.undo_stack.len());
+    }
+
+    fn save_state(&mut self) {
+        // Save current state to undo stack
+        let snapshot = self.snapshot();
+        self.push_undo(snapshot);
     }
     
     fn undo(&mut self) {
@@ -876,7 +1076,7 @@ impl EditorState {
             // Restore previous state
             self.restore(previous_state);
             // Clear any selections/edits that may now be invalid
-            self.selected_entity = None;
+            self.selection.clear();
             self.editing_polygon_entity = None;
             self.editing_polygon_point = None;
             self.dragging_entity = false;
@@ -894,7 +1094,7 @@ impl EditorState {
             // Restore next state
             self.restore(next_state);
             // Clear any selections/edits that may now be invalid
-            self.selected_entity = None;
+            self.selection.clear();
             self.editing_polygon_entity = None;
             self.editing_polygon_point = None;
             self.dragging_entity = false;
@@ -1084,7 +1284,7 @@ impl EditorState {
         self.level_exit = level_data.exit.map(|p| Pos2::new(p[0], p[1]));
         
         // Clear selections
-        self.selected_entity = None;
+        self.selection.clear();
         self.editing_polygon_entity = None;
         self.editing_polygon_point = None;
         
@@ -1294,7 +1494,7 @@ impl EditorState {
         self.tool_before_play = Some((self.tool.clone(), self.current_tool_name.clone()));
         self.view_before_play = Some(camera::capture(&self.scroll));
         // Drop any in-flight interaction so its release cannot commit an edit mid-play.
-        self.dragging_entity = false;
+        self.end_select_gesture();
         self.dragging_polygon_point = false;
         self.dragging_toolbox = false;
         self.drag_start = None;
@@ -1787,7 +1987,7 @@ impl EditorState {
                 if nothing_remembered {
                     ui.label("No patterns used yet.");
                 } else if !can {
-                    ui.label("Select a blocker or other polygon to apply a pattern.");
+                    ui.label("Select a single blocker or other polygon to apply a pattern.");
                 }
                 ui.horizontal_wrapped(|ui| {
                     for (path, tex) in &thumbs {
@@ -1807,7 +2007,7 @@ impl EditorState {
                                 if can {
                                     widget.on_hover_text(&name)
                                 } else {
-                                    widget.on_disabled_hover_text("Select a polygon first.")
+                                    widget.on_disabled_hover_text("Select a single polygon first.")
                                 }
                             }
                             // Still on disk, but unreadable. Shown and never applicable,
@@ -1827,7 +2027,7 @@ impl EditorState {
                 ui.separator();
                 if ui
                     .add_enabled(can, egui::Button::new("Browse\u{2026}"))
-                    .on_disabled_hover_text("Select a polygon first.")
+                    .on_disabled_hover_text("Select a single polygon first.")
                     .clicked()
                 {
                     browse = true;
@@ -1866,10 +2066,17 @@ impl EditorState {
             egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
             egui::Key::Z,
         ));
+        let select_all = ctx.format_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::COMMAND,
+            egui::Key::A,
+        ));
+        let command = if ctx.os() == egui::os::OperatingSystem::Mac { "⌘" } else { "Ctrl" };
         let content = HelpContent::build(
             self.toolbox_layout.as_ref().map(|l| l.tools.as_slice()),
             &undo,
             &redo,
+            &select_all,
+            command,
         );
 
         // Keep the whole window on screen at the 800x720 minimum size.
@@ -2070,6 +2277,35 @@ impl eframe::App for EditorState {
                         self.request_action(PendingAction::Exit);
                     }
                 });
+                ui.menu_button("Edit", |ui| {
+                    let can_select = self.can_change_selection();
+                    let why_not = self.selection_blocked_reason();
+                    let select_all_shortcut = ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::A,
+                    ));
+                    if ui
+                        .add_enabled(
+                            can_select,
+                            egui::Button::new("Select All").shortcut_text(select_all_shortcut),
+                        )
+                        .on_disabled_hover_text(why_not)
+                        .clicked()
+                    {
+                        self.ui_consumed_click = true;
+                        ui.close_menu();
+                        self.select_all();
+                    }
+                    if ui
+                        .add_enabled(can_select, egui::Button::new("Deselect All"))
+                        .on_disabled_hover_text(why_not)
+                        .clicked()
+                    {
+                        self.ui_consumed_click = true;
+                        ui.close_menu();
+                        self.deselect_all();
+                    }
+                });
                 ui.menu_button("Level", |ui| {
                     // Generating replaces the level being played, exactly as New Level and
                     // Load Level would, so it is unavailable for the same reason.
@@ -2093,13 +2329,13 @@ impl eframe::App for EditorState {
                     }
                     ui.separator();
 
-                    // Both pattern items need a polygon selected and play stopped; the
+                    // Both pattern items need exactly one polygon selected and play stopped; the
                     // hover text says which, so a greyed item is never a mystery.
                     let can = self.can_set_pattern();
                     let why = if self.play.is_some() {
                         "The level is never changed while playing."
                     } else {
-                        "Select a blocker or other polygon first."
+                        "Select a single blocker or other polygon first."
                     };
 
                     if ui
@@ -2269,6 +2505,8 @@ impl eframe::App for EditorState {
             );
         }
 
+        // A focused text field (the AI prompt, the size dialog) owns ⌘A for its own text.
+        let text_has_focus = ctx.wants_keyboard_input();
         ctx.input(|i| {
 
             // Arrow-key scrolling is handled by the ScrollModel step above.
@@ -2304,6 +2542,11 @@ impl eframe::App for EditorState {
                 }
             }
             
+            // Select every entity with Cmd+A (Ctrl+A on Windows/Linux)
+            if select_all_requested(i.modifiers.command, i.key_pressed(egui::Key::A), editing, text_has_focus) {
+                self.select_all();
+            }
+
             // Cancel polygon or exit polygon edit mode with Escape key
             if i.key_pressed(egui::Key::Escape) {
                 // Closing the help always wins, so a stray Escape can never also
@@ -2316,6 +2559,7 @@ impl eframe::App for EditorState {
                         editing && self.drawing_polygon.is_some(),
                         editing && self.editing_polygon_entity.is_some(),
                         editing && self.drawing_rope.is_some(),
+                        editing && !self.selection.is_empty(),
                     )
                 };
                 match action {
@@ -2335,8 +2579,12 @@ impl eframe::App for EditorState {
                         self.editing_polygon_entity = None;
                         self.editing_polygon_point = None;
                         self.dragging_polygon_point = false;
-                        self.selected_entity = None;
+                        self.selection.clear();
                         trace!("polygon_edit_mode_cancelled");
+                    }
+                    EscapeAction::ClearSelection => {
+                        self.selection.clear();
+                        trace!("selection_cleared_by_escape");
                     }
                     EscapeAction::Nothing => {}
                 }
@@ -2403,7 +2651,9 @@ impl eframe::App for EditorState {
             let toolbox_rect = get_toolbox_rect(layout, self.toolbox_pos);
             
             if let Some(pos) = pointer_pos {
-                if toolbox_rect.contains(pos) && !pointer_over_help {
+                // A Select drag or box that wanders over the toolbox keeps going.
+                let select_gesture = self.dragging_entity || self.selection_box.is_some();
+                if toolbox_rect.contains(pos) && !pointer_over_help && !select_gesture {
                     if !self.dragging_toolbox {
                         self.dragging_toolbox = true;
                         self.drag_start = pointer_pos;
@@ -2463,7 +2713,7 @@ impl eframe::App for EditorState {
 
         trace!("update_handle_tool_selection_end current_tool={:?}", self.tool);
 
-        trace!("update_entity_drag_start dragging={} selected={:?}", self.dragging_entity, self.selected_entity);
+        trace!("update_entity_drag_start dragging={} selected={}", self.dragging_entity, self.selection.len());
         // Handle polygon point dragging
         if self.dragging_polygon_point && pointer_pressed && self.play.is_none() {
             if let (Some(pos), Some(entity_idx), Some(point_idx)) = (pointer_pos, self.editing_polygon_entity, self.editing_polygon_point) {
@@ -2488,38 +2738,9 @@ impl eframe::App for EditorState {
             trace!("polygon_point_drag_end");
         }
         
-        // Handle entity dragging
-        if self.dragging_entity && pointer_pressed && self.play.is_none() {
-            if let (Some(pos), Some(entity_idx)) = (pointer_pos, self.selected_entity) {
-                if entity_idx < self.entities.len() {
-                    // Initialize drag_start if not set
-                    if self.drag_start.is_none() {
-                        self.drag_start = Some(pos);
-                    }
-                    
-                    // Calculate the delta from the last frame
-                    if let Some(last_pos) = self.drag_start {
-                        let frame_delta = pos - last_pos;
-                        if frame_delta.length_sq() > 0.0 {
-                            self.entities[entity_idx].translate(frame_delta);
-                            trace!("entity_drag_update idx={} delta={:?}", entity_idx, frame_delta);
-                        }
-                        self.drag_start = Some(pos);
-                    }
-                }
-            }
-        }
-        
-        if pointer_released && self.dragging_entity {
-            self.dragging_entity = false;
-            self._drag_offset = None;
-            self.drag_start = None;
-            // Save state after entity was moved
-            if self.selected_entity.is_some() {
-                self.save_state();
-            }
-            trace!("entity_drag_end entity={:?}", self.selected_entity);
-        }
+        // Select tool: group drag and the selection box.
+        let additive = ctx.input(|i| i.modifiers.shift || i.modifiers.command);
+        self.handle_select_pointer(ctx, &pointer, additive);
         trace!("update_entity_drag_end");
 
         trace!("update_central_panel_start");
@@ -2580,7 +2801,7 @@ impl eframe::App for EditorState {
             // Draw all entities
             let mut rope_idx = 0;
             for (idx, entity) in self.entities.iter().enumerate() {
-                let is_selected = self.selected_entity == Some(idx);
+                let is_selected = self.selection.contains(idx);
                 let is_editing = self.editing_polygon_entity == Some(idx);
 
                 // Ropes swing while playing: draw them along their current angle. The
@@ -2647,6 +2868,13 @@ impl eframe::App for EditorState {
                         }
                     }
                 }
+            }
+
+            // The selection box, once it has moved far enough to be one.
+            if let Some(selection_box) = self.selection_box.filter(|b| b.is_drag()) {
+                let rect = selection_box.rect().translate(-self.scroll_offset);
+                painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(80, 160, 255, 30));
+                painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, Color32::from_rgb(80, 160, 255)));
             }
 
             // Draw bitmap preview at mouse position when bitmap tool selected
@@ -2763,6 +2991,8 @@ impl eframe::App for EditorState {
                                 self.last_click_time = Some(current_time);
                                 self.last_click_pos = Some(world_pos);
                             }
+                            // The release of a selection box: already handled, not a click.
+                            Tool::Select if self.suppress_canvas_click => {}
                             Tool::Select => {
                                 // If in polygon edit mode, check for point clicks first
                                 let mut handle_normal_selection = true;
@@ -2788,7 +3018,7 @@ impl eframe::App for EditorState {
                                                 // Clicked outside polygon - exit edit mode
                                                 self.editing_polygon_entity = None;
                                                 self.editing_polygon_point = None;
-                                                self.selected_entity = None;
+                                                self.selection.clear();
                                                 trace!("exit_polygon_edit_mode");
                                                 handle_normal_selection = false;
                                             } else {
@@ -2803,44 +3033,28 @@ impl eframe::App for EditorState {
                                 
                                 if handle_normal_selection {
                                 
-                                // Check if clicking on any entity (iterate backwards for top-most first)
-                                let mut clicked_entity = None;
-                                for (idx, entity) in self.entities.iter().enumerate().rev() {
-                                    if entity.contains_point(world_pos) {
-                                        clicked_entity = Some(idx);
-                                        break;
-                                    }
-                                }
-                                
-                                if let Some(idx) = clicked_entity {
-                                    // Check for double-click on polygon to enter edit mode
-                                    if is_double_click && matches!(self.entities[idx], Entity::Polygon(_)) {
-                                        self.editing_polygon_entity = Some(idx);
-                                        self.editing_polygon_point = None;
-                                        self.selected_entity = Some(idx);
-                                        self.dragging_entity = false;
-                                        trace!("enter_polygon_edit_mode idx={}", idx);
-                                        // Reset click tracking to prevent further processing
-                                        self.last_click_time = None;
-                                        self.last_click_pos = None;
-                                    } else {
-                                        // Single click - normal selection and dragging
-                                        self.selected_entity = Some(idx);
-                                        self.dragging_entity = true;
-                                        self.drag_start = pointer_pos;
-                                        self.editing_polygon_entity = None;
-                                        self.editing_polygon_point = None;
-                                        trace!("entity_drag_start idx={} type={}", idx, self.entities[idx].entity_type());
-                                        // Update click tracking for select tool
-                                        self.last_click_time = Some(current_time);
-                                        self.last_click_pos = Some(world_pos);
-                                    }
-                                } else {
-                                    self.selected_entity = None;
+                                // The top-most entity under the cursor, if any.
+                                let clicked_entity = self.entity_at(world_pos);
+
+                                if let Some(idx) = clicked_entity.filter(|&idx| {
+                                    is_double_click && !additive && matches!(self.entities[idx], Entity::Polygon(_))
+                                }) {
+                                    // Double-click on a polygon enters vertex-edit mode for it alone.
+                                    self.editing_polygon_entity = Some(idx);
+                                    self.editing_polygon_point = None;
+                                    self.selection = Selection::single(idx);
                                     self.dragging_entity = false;
+                                    trace!("enter_polygon_edit_mode idx={}", idx);
+                                    // Reset click tracking to prevent further processing
+                                    self.last_click_time = None;
+                                    self.last_click_pos = None;
+                                } else {
+                                    // Plain click selects (the press already grabbed it for
+                                    // dragging); Shift/⌘ toggles; empty canvas deselects.
+                                    self.selection.click(clicked_entity, additive);
                                     self.editing_polygon_entity = None;
                                     self.editing_polygon_point = None;
-                                    trace!("deselect_all");
+                                    trace!("select_click entity={:?} additive={} selected={}", clicked_entity, additive, self.selection.len());
                                     // Update click tracking for select tool
                                     self.last_click_time = Some(current_time);
                                     self.last_click_pos = Some(world_pos);
@@ -2861,15 +3075,8 @@ impl eframe::App for EditorState {
                                     let entity_type = self.entities[idx].entity_type().to_string();
                                     self.save_state();
                                     self.entities.remove(idx);
-                                    // Clear selection if we deleted the selected entity
-                                    if self.selected_entity == Some(idx) {
-                                        self.selected_entity = None;
-                                    } else if let Some(sel_idx) = self.selected_entity {
-                                        // Adjust selection index if we deleted an entity before it
-                                        if idx < sel_idx {
-                                            self.selected_entity = Some(sel_idx - 1);
-                                        }
-                                    }
+                                    // The removed entity leaves the selection; the rest stay selected.
+                                    self.selection.entity_removed(idx);
                                     // Clear edit mode if we deleted the entity being edited
                                     if self.editing_polygon_entity == Some(idx) {
                                         self.editing_polygon_entity = None;
@@ -3027,7 +3234,7 @@ mod editor_state_tests {
             .expect("the bundled wall.png should load");
         e.play_spawn = Some(Pos2::new(120.0, 340.0));
         e.last_click_pos = Some(Pos2::new(500.0, 600.0));
-        e.selected_entity = Some(1);
+        e.selection = Selection::single(1);
         e.editing_polygon_entity = Some(1);
         e.editing_polygon_point = Some(2);
         e.dragging_entity = true;
@@ -3141,7 +3348,7 @@ mod editor_state_tests {
     fn a_generated_level_clears_any_selection_or_half_drawn_shape() {
         let mut e = a_working_editor();
         e.apply_generated_level(&a_generated_level());
-        assert_eq!(e.selected_entity, None);
+        assert!(e.selection.is_empty());
         assert_eq!(e.editing_polygon_entity, None);
         assert_eq!(e.editing_polygon_point, None);
         assert_eq!(e.drawing_polygon, None);
@@ -3453,7 +3660,7 @@ mod editor_state_tests {
         let mut e = EditorState::default();
         e.entities = vec![a_polygon(), a_polygon()];
         e.level_size = Some(Vec2::new(25600.0, 720.0));
-        e.selected_entity = Some(1);
+        e.selection = Selection::single(1);
         e.dragging_entity = true;
         e.drag_start = Some(Pos2::new(300.0, 300.0));
         e.scroll = ScrollModel { offset: Vec2::ZERO, velocity: Vec2::new(900.0, 0.0) };
@@ -3571,7 +3778,7 @@ mod editor_state_tests {
         assert!(!e.background_controller.has_image(), "and no background image");
         assert_eq!(e.play_spawn, None, "no spawn point");
         assert_eq!(e.last_click_pos, None, "and no click for play to spawn from");
-        assert_eq!(e.selected_entity, None, "nothing selected");
+        assert!(e.selection.is_empty(), "nothing selected");
         assert_eq!(e.editing_polygon_entity, None);
         assert_eq!(e.editing_polygon_point, None, "no polygon being edited");
         assert!(!e.dragging_entity && !e.dragging_polygon_point, "no drag in progress");
@@ -3804,7 +4011,7 @@ mod editor_state_tests {
     fn an_editor_with_a_blocker_selected() -> EditorState {
         let mut e = EditorState::default();
         e.entities = vec![a_blocker(), a_blocker()];
-        e.selected_entity = Some(0);
+        e.selection = Selection::single(0);
         e.config_path_override = Some(a_temp_config_path());
         e.last_save_hash = e.compute_entities_hash();
         e
@@ -3913,17 +4120,17 @@ mod editor_state_tests {
         let mut e = an_editor_with_a_blocker_selected();
         assert!(e.can_set_pattern(), "a selected polygon, not playing");
 
-        e.selected_entity = None;
+        e.selection.clear();
         assert!(!e.can_set_pattern(), "nothing selected");
 
-        e.selected_entity = Some(0);
+        e.selection = Selection::single(0);
         e.canvas_rect = Some(CANVAS);
         e.start_play();
         assert!(!e.can_set_pattern(), "the level is never changed while playing");
 
         e.stop_play();
         e.entities.push(Entity::new_bitmap(Pos2::ZERO, "coin_tool".to_string(), None));
-        e.selected_entity = Some(e.entities.len() - 1);
+        e.selection = Selection::single(e.entities.len() - 1);
         assert!(!e.can_set_pattern(), "a coin is not a polygon");
         let _ = std::fs::remove_file(e.config_file_path());
     }
@@ -3931,7 +4138,7 @@ mod editor_state_tests {
     #[test]
     fn applying_a_pattern_does_nothing_when_the_commands_are_unavailable() {
         let mut e = an_editor_with_a_blocker_selected();
-        e.selected_entity = None;
+        e.selection.clear();
         let undos_before = e.undo_stack.len();
 
         e.apply_pattern(Some("/tmp/bricks.png".to_string()));
@@ -3977,7 +4184,7 @@ mod editor_state_tests {
         let config = a_temp_config_path();
         let mut e = EditorState::default();
         e.entities = vec![a_blocker()];
-        e.selected_entity = Some(0);
+        e.selection = Selection::single(0);
         e.config_path_override = Some(config.clone());
 
         // Something else already owns keys in this file.
@@ -4365,5 +4572,340 @@ mod editor_state_tests {
 
         let _ = std::fs::remove_file(&config);
         let _ = std::fs::remove_file(&here);
+    }
+
+    // ── Multi-select ─────────────────────────────────────────────────────────
+
+    fn wall_at(x: f32, y: f32) -> Entity {
+        Entity::new_polygon_with_type_and_color(
+            vec![Pos2::new(x, y), Pos2::new(x + 60.0, y), Pos2::new(x + 60.0, y + 30.0), Pos2::new(x, y + 30.0)],
+            "wall_tool".to_string(),
+            Some("#808080".to_string()),
+        )
+    }
+
+    /// Two walls, a rope and a coin, well clear of the toolbox, with the Select tool on.
+    fn a_select_editor() -> EditorState {
+        let mut e = EditorState::default();
+        e.entities = vec![
+            wall_at(400.0, 300.0),                                                  // 0
+            wall_at(500.0, 300.0),                                                  // 1
+            Entity::new_rope(Pos2::new(620.0, 250.0), 120.0),                       // 2
+            Entity::new_bitmap(Pos2::new(900.0, 600.0), "coin_tool".to_string(), None), // 3
+        ];
+        e.config_path_override = Some(a_temp_config_path());
+        e.last_save_hash = e.compute_entities_hash();
+        e
+    }
+
+    /// One headless frame through the Select gesture, exactly as `update` runs it.
+    fn select_frame(e: &mut EditorState, ctx: &egui::Context, events: Vec<egui::Event>, additive: bool) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0))),
+            events,
+            ..Default::default()
+        };
+        ctx.begin_frame(raw);
+        let pointer = ctx.input(|i| i.pointer.clone());
+        e.handle_select_pointer(ctx, &pointer, additive);
+        let _ = ctx.end_frame();
+    }
+
+    /// Press at `from`, move to `to` in a few steps, release there.
+    fn drag(e: &mut EditorState, ctx: &egui::Context, from: Pos2, to: Pos2, additive: bool) {
+        select_frame(e, ctx, press(from), additive);
+        for t in [0.25, 0.5, 0.75] {
+            select_frame(e, ctx, vec![egui::Event::PointerMoved(from + (to - from) * t)], additive);
+        }
+        select_frame(e, ctx, release(to), additive);
+    }
+
+    fn selected(e: &EditorState) -> Vec<usize> {
+        e.selection.iter().collect()
+    }
+
+    fn origins(e: &EditorState) -> Vec<Pos2> {
+        e.entities.iter().map(|ent| ent.bounds().min).collect()
+    }
+
+    #[test]
+    fn select_all_then_dragging_one_moves_them_all_and_one_undo_puts_them_back() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        let before = origins(&e);
+        e.select_all();
+        assert_eq!(selected(&e), vec![0, 1, 2, 3], "every entity highlighted");
+
+        drag(&mut e, &ctx, Pos2::new(420.0, 310.0), Pos2::new(470.0, 310.0), false);
+
+        assert_eq!(selected(&e), vec![0, 1, 2, 3], "grabbing part of the selection kept the group");
+        for (b, a) in before.iter().zip(origins(&e)) {
+            assert_eq!(a - *b, Vec2::new(50.0, 0.0), "every entity moved 50 px right");
+        }
+        assert_eq!(e.undo_stack.len(), 1, "one drag is one undo step");
+        assert!(!e.dragging_entity && e.drag_snapshot.is_none(), "the drag is over");
+
+        e.undo();
+        assert_eq!(origins(&e), before, "one undo puts every entity back");
+        assert!(e.selection.is_empty(), "and undo clears the selection");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_plain_press_on_an_unselected_entity_selects_and_drags_only_it() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        e.selection = Selection::single(0);
+        let before = origins(&e);
+
+        drag(&mut e, &ctx, Pos2::new(520.0, 310.0), Pos2::new(520.0, 350.0), false);
+
+        assert_eq!(selected(&e), vec![1]);
+        let after = origins(&e);
+        assert_eq!(after[1] - before[1], Vec2::new(0.0, 40.0));
+        assert_eq!(after[0], before[0], "the previously selected wall stayed put");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_press_and_release_without_moving_leaves_no_undo_step() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        select_frame(&mut e, &ctx, press(Pos2::new(420.0, 310.0)), false);
+        select_frame(&mut e, &ctx, release(Pos2::new(420.0, 310.0)), false);
+        assert_eq!(selected(&e), vec![0]);
+        assert!(e.undo_stack.is_empty(), "a click is not an edit");
+        assert!(!e.has_unsaved_changes());
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_modifier_press_on_an_entity_neither_grabs_nor_moves_it() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        e.selection = Selection::single(0);
+        let before = origins(&e);
+        drag(&mut e, &ctx, Pos2::new(520.0, 310.0), Pos2::new(560.0, 310.0), true);
+        assert_eq!(origins(&e), before, "nothing moved");
+        assert_eq!(selected(&e), vec![0], "the toggle is left to the click");
+        assert!(e.selection_box.is_none());
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_box_across_two_walls_and_a_rope_selects_exactly_those() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        e.selection = Selection::single(3);
+
+        // From empty canvas above-left of wall 0 to past the rope.
+        select_frame(&mut e, &ctx, press(Pos2::new(380.0, 200.0)), false);
+        select_frame(&mut e, &ctx, vec![egui::Event::PointerMoved(Pos2::new(500.0, 280.0))], false);
+        let live = e.selection_box.expect("the box follows the cursor");
+        assert!(live.is_drag());
+        assert_eq!(live.rect(), egui::Rect::from_min_max(Pos2::new(380.0, 200.0), Pos2::new(500.0, 280.0)));
+        select_frame(&mut e, &ctx, release(Pos2::new(640.0, 320.0)), false);
+
+        assert_eq!(selected(&e), vec![0, 1, 2], "a plain box replaced the coin with what it touched");
+        assert!(e.selection_box.is_none());
+        assert!(e.suppress_canvas_click, "the release is not also a click on empty canvas");
+        assert!(e.undo_stack.is_empty(), "selecting is not an edit");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_box_started_with_shift_adds_to_the_selection() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        e.selection = Selection::single(3);
+        drag(&mut e, &ctx, Pos2::new(380.0, 200.0), Pos2::new(450.0, 320.0), true);
+        assert_eq!(selected(&e), vec![0, 3]);
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_box_follows_the_view_while_it_scrolls() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        select_frame(&mut e, &ctx, press(Pos2::new(380.0, 200.0)), false);
+        // The view scrolls 200 px right under a still pointer.
+        e.scroll_offset = Vec2::new(200.0, 0.0);
+        select_frame(&mut e, &ctx, vec![], false);
+        let b = e.selection_box.expect("still drawing");
+        assert_eq!(b.origin, Pos2::new(380.0, 200.0), "the start stays where it was in the level");
+        assert_eq!(b.current, Pos2::new(580.0, 200.0), "the far corner moves with the view");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_press_that_moves_under_four_pixels_is_a_click_not_a_box() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        e.selection = Selection::all(4);
+        select_frame(&mut e, &ctx, press(Pos2::new(380.0, 200.0)), false);
+        select_frame(&mut e, &ctx, release(Pos2::new(383.0, 200.0)), false);
+        assert_eq!(selected(&e), vec![0, 1, 2, 3], "the box did nothing; the click deselects");
+        assert!(!e.suppress_canvas_click, "so the click handler still sees it");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn no_box_starts_in_edit_mode_while_playing_or_on_the_minimap() {
+        let ctx = egui::Context::default();
+
+        let mut e = a_select_editor();
+        e.editing_polygon_entity = Some(0);
+        select_frame(&mut e, &ctx, press(Pos2::new(380.0, 200.0)), false);
+        assert!(e.selection_box.is_none(), "edit-mode clicks keep their vertex meaning");
+
+        let mut e = a_select_editor();
+        e.level_size = Some(Vec2::new(25600.0, 720.0));
+        e.minimap_layout = minimap::layout(CANVAS, egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 760.0)), e.resolved_level_size());
+        let on_minimap = e.minimap_layout.expect("a wide level has a minimap").inner.center();
+        select_frame(&mut e, &ctx, press(on_minimap), false);
+        assert!(e.selection_box.is_none(), "the minimap owns its presses");
+
+        let mut e = a_select_editor();
+        e.tool = Tool::DrawPolygon;
+        select_frame(&mut e, &ctx, press(Pos2::new(380.0, 200.0)), false);
+        assert!(e.selection_box.is_none(), "only the Select tool draws boxes");
+
+        let mut e = a_select_editor();
+        e.canvas_rect = Some(CANVAS);
+        e.start_play();
+        select_frame(&mut e, &ctx, press(Pos2::new(380.0, 200.0)), false);
+        assert!(e.selection_box.is_none() && !e.dragging_entity, "play never selects");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn select_all_leaves_edit_mode_but_not_the_tool_or_a_drawing_in_progress() {
+        let mut e = a_select_editor();
+        e.editing_polygon_entity = Some(0);
+        e.editing_polygon_point = Some(1);
+        e.tool = Tool::DrawPolygon;
+        e.drawing_polygon = Some(vec![Pos2::new(1.0, 1.0)]);
+        e.drawing_rope = Some(Pos2::new(5.0, 5.0));
+
+        e.select_all();
+
+        assert_eq!(selected(&e), vec![0, 1, 2, 3]);
+        assert_eq!(e.editing_polygon_entity, None);
+        assert_eq!(e.editing_polygon_point, None);
+        assert!(e.tool == Tool::DrawPolygon, "the tool is unchanged");
+        assert!(e.drawing_polygon.is_some() && e.drawing_rope.is_some(), "nothing in progress is cancelled");
+
+        e.deselect_all();
+        assert!(e.selection.is_empty());
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn select_all_and_deselect_all_are_inert_while_playing_or_in_the_size_dialog() {
+        let mut e = a_select_editor();
+        e.size_dialog = Some(("100".to_string(), "100".to_string()));
+        e.select_all();
+        assert!(e.selection.is_empty(), "the size dialog is modal");
+        e.size_dialog = None;
+
+        e.selection = Selection::single(1);
+        e.canvas_rect = Some(CANVAS);
+        e.start_play();
+        e.select_all();
+        assert_eq!(selected(&e), vec![1], "play never changes the selection");
+        e.deselect_all();
+        assert_eq!(selected(&e), vec![1]);
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn patterns_need_exactly_one_polygon_selected() {
+        let mut e = a_select_editor();
+        e.selection = Selection::single(0);
+        assert!(e.can_set_pattern(), "one wall");
+        e.selection.toggle(1);
+        assert!(!e.can_set_pattern(), "two walls is not a single polygon");
+        let undos = e.undo_stack.len();
+        e.apply_pattern(Some("/tmp/bricks.png".to_string()));
+        assert!(pattern_of(&e, 0).is_none() && pattern_of(&e, 1).is_none(), "nothing patterned");
+        assert_eq!(e.undo_stack.len(), undos);
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn a_click_that_wobbles_under_four_pixels_moves_nothing_and_leaves_no_undo_step() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        let before = origins(&e);
+        select_frame(&mut e, &ctx, press(Pos2::new(420.0, 310.0)), false);
+        select_frame(&mut e, &ctx, vec![egui::Event::PointerMoved(Pos2::new(422.0, 311.0))], false);
+        select_frame(&mut e, &ctx, release(Pos2::new(423.0, 310.0)), false);
+        assert_eq!(origins(&e), before, "a 3 px wobble is still a click");
+        assert!(e.undo_stack.is_empty());
+        assert_eq!(selected(&e), vec![0], "but the click still selected the wall");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn once_past_the_dead_zone_the_drag_catches_up_the_whole_distance() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        let before = origins(&e);
+        select_frame(&mut e, &ctx, press(Pos2::new(420.0, 310.0)), false);
+        select_frame(&mut e, &ctx, vec![egui::Event::PointerMoved(Pos2::new(422.0, 310.0))], false);
+        assert_eq!(origins(&e), before, "still inside the dead zone");
+        select_frame(&mut e, &ctx, vec![egui::Event::PointerMoved(Pos2::new(430.0, 310.0))], false);
+        assert_eq!(origins(&e)[0] - before[0], Vec2::new(10.0, 0.0), "the entity stays under the pointer");
+        select_frame(&mut e, &ctx, release(Pos2::new(431.0, 310.0)), false);
+        assert_eq!(origins(&e)[0] - before[0], Vec2::new(11.0, 0.0), "small steps after that all count");
+        assert_eq!(e.undo_stack.len(), 1);
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn starting_play_mid_drag_keeps_the_partial_move_as_one_undo_step() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        let before = origins(&e);
+        select_frame(&mut e, &ctx, press(Pos2::new(420.0, 310.0)), false);
+        select_frame(&mut e, &ctx, vec![egui::Event::PointerMoved(Pos2::new(450.0, 310.0))], false);
+        e.canvas_rect = Some(CANVAS);
+        e.start_play();
+        assert!(!e.dragging_entity && e.drag_snapshot.is_none(), "the drag is over");
+        assert_eq!(e.undo_stack.len(), 1, "the part already moved is undoable");
+        // The release lands during play and changes nothing.
+        select_frame(&mut e, &ctx, release(Pos2::new(500.0, 310.0)), false);
+        assert_eq!(origins(&e)[0] - before[0], Vec2::new(30.0, 0.0));
+        e.stop_play();
+        e.undo();
+        assert_eq!(origins(&e), before, "one undo puts it back");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn starting_play_mid_box_drops_the_box_without_changing_the_selection() {
+        let ctx = egui::Context::default();
+        let mut e = a_select_editor();
+        e.selection = Selection::single(3);
+        select_frame(&mut e, &ctx, press(Pos2::new(380.0, 200.0)), false);
+        select_frame(&mut e, &ctx, vec![egui::Event::PointerMoved(Pos2::new(640.0, 320.0))], false);
+        e.canvas_rect = Some(CANVAS);
+        e.start_play();
+        assert!(e.selection_box.is_none());
+        select_frame(&mut e, &ctx, release(Pos2::new(640.0, 320.0)), false);
+        assert_eq!(selected(&e), vec![3], "the release during play selects nothing");
+        let _ = std::fs::remove_file(e.config_file_path());
+    }
+
+    #[test]
+    fn the_edit_menu_says_why_select_all_is_unavailable() {
+        let mut e = a_select_editor();
+        e.size_dialog = Some(("100".to_string(), "100".to_string()));
+        assert_eq!(e.selection_blocked_reason(), "Close the Level Size dialog first");
+        e.size_dialog = None;
+        e.canvas_rect = Some(CANVAS);
+        e.start_play();
+        assert_eq!(e.selection_blocked_reason(), "Stop play mode first");
+        let _ = std::fs::remove_file(e.config_file_path());
     }
 }

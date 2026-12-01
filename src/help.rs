@@ -41,6 +41,8 @@ pub enum EscapeAction {
     CancelPolygon,
     CancelRope,
     ExitEditMode,
+    /// Nothing else to do: drop the selection.
+    ClearSelection,
     Nothing,
 }
 
@@ -55,6 +57,7 @@ pub fn escape_action(
     drawing_polygon: bool,
     editing_polygon: bool,
     drawing_rope: bool,
+    has_selection: bool,
 ) -> EscapeAction {
     if escape_closes_help(help_open) {
         EscapeAction::CloseHelp
@@ -66,6 +69,8 @@ pub fn escape_action(
         EscapeAction::CancelPolygon
     } else if editing_polygon {
         EscapeAction::ExitEditMode
+    } else if has_selection {
+        EscapeAction::ClearSelection
     } else {
         EscapeAction::Nothing
     }
@@ -99,15 +104,24 @@ fn kind_hint(tool_type: &str) -> &'static str {
 }
 
 impl HelpContent {
-    /// `undo_label` / `redo_label` come from `egui::Context::format_shortcut` so the
-    /// caller decides between ⌘ and Ctrl; this module stays platform-agnostic.
-    pub fn build(tools: Option<&[ToolDef]>, undo_label: &str, redo_label: &str) -> Self {
+    /// `undo_label` / `redo_label` / `select_all_label` come from
+    /// `egui::Context::format_shortcut`, and `command` names the command key ("⌘" or
+    /// "Ctrl"), so the caller decides between ⌘ and Ctrl; this module stays
+    /// platform-agnostic.
+    pub fn build(
+        tools: Option<&[ToolDef]>,
+        undo_label: &str,
+        redo_label: &str,
+        select_all_label: &str,
+        command: &str,
+    ) -> Self {
         let keyboard = vec![
             HelpEntry::new("← → ↑ ↓", "Scroll the canvas. Hold to accelerate; release to glide to a stop."),
             HelpEntry::new("Enter", "Finish the polygon being drawn (needs at least 3 vertices)."),
             HelpEntry::new(
                 "Escape",
-                "Close this help; otherwise cancel the polygon or rope being drawn or leave polygon edit mode.",
+                "Close this help; otherwise cancel the polygon or rope being drawn or leave polygon edit mode; \
+                 otherwise clear the selection.",
             ),
             HelpEntry::new(
                 "Delete / Backspace",
@@ -115,6 +129,10 @@ impl HelpContent {
             ),
             HelpEntry::new(undo_label, "Undo the last change."),
             HelpEntry::new(redo_label, "Redo the last undone change."),
+            HelpEntry::new(
+                select_all_label,
+                "Select every entity in the level (not while typing in a text field).",
+            ),
             HelpEntry::new("F1 / ?", "Show or hide this help."),
             HelpEntry::new("F5", "Start or stop play mode. The character starts at the centre of the visible canvas."),
             HelpEntry::new(
@@ -143,7 +161,19 @@ impl HelpContent {
             ),
             HelpEntry::new(
                 "Left click — Select tool",
-                "Select the entity under the cursor; drag to move it. Click empty canvas to deselect.",
+                "Select the entity under the cursor; drag to move it. Dragging an entity that is \
+                 already selected moves the whole selection together. Click empty canvas to deselect.",
+            ),
+            HelpEntry::new(
+                format!("Shift-click / {command}-click — Select tool"),
+                "Add the entity under the cursor to the selection, or take it out if it is already in.",
+            ),
+            HelpEntry::new(
+                "Drag on empty canvas — Select tool",
+                format!(
+                    "Draw a selection box; on release every entity it touches is selected. \
+                     Hold Shift or {command} when you start to add to the selection instead."
+                ),
             ),
             HelpEntry::new("Left click — Delete tool", "Remove the entity under the cursor."),
             HelpEntry::new("Left click — polygon tools", "Add a vertex at the cursor."),
@@ -204,6 +234,11 @@ impl HelpContent {
                 "Quit; asks whether to save first when there are unsaved changes.",
             ),
             HelpEntry::new(
+                format!("Edit \u{2192} Select All ({select_all_label})"),
+                "Select every entity in the level.",
+            ),
+            HelpEntry::new("Edit \u{2192} Deselect All", "Clear the selection."),
+            HelpEntry::new(
                 "Level \u{2192} Generate Level with AI\u{2026}",
                 "Describe an area and have an AI model write it \u{2014} OpenAI by default, \
                  or a model on your own machine by changing the endpoint. The level is \
@@ -217,7 +252,8 @@ impl HelpContent {
             ),
             HelpEntry::new(
                 "Level \u{2192} Blocker Pattern\u{2026}",
-                "Fill the selected polygon with an image from disk, tiled at its own size. Saved with the level.",
+                "Fill the selected polygon with an image from disk, tiled at its own size. Saved with the level. \
+                 Needs exactly one polygon selected.",
             ),
             HelpEntry::new(
                 "Level \u{2192} Clear Pattern",
@@ -250,7 +286,7 @@ mod tests {
     }
 
     fn build_default(tools: Option<&[ToolDef]>) -> HelpContent {
-        HelpContent::build(tools, "⌘Z", "⇧⌘Z")
+        HelpContent::build(tools, "⌘Z", "⇧⌘Z", "⌘A", "⌘")
     }
 
     fn labels(entries: &[HelpEntry]) -> Vec<&str> {
@@ -263,10 +299,10 @@ mod tests {
 
     #[test]
     fn escape_closes_help_first_regardless_of_polygon_state() {
-        assert_eq!(escape_action(true, true, true, false), EscapeAction::CloseHelp);
-        assert_eq!(escape_action(true, true, false, false), EscapeAction::CloseHelp);
-        assert_eq!(escape_action(true, false, true, false), EscapeAction::CloseHelp);
-        assert_eq!(escape_action(true, false, false, false), EscapeAction::CloseHelp);
+        assert_eq!(escape_action(true, true, true, false, false), EscapeAction::CloseHelp);
+        assert_eq!(escape_action(true, true, false, false, false), EscapeAction::CloseHelp);
+        assert_eq!(escape_action(true, false, true, false, false), EscapeAction::CloseHelp);
+        assert_eq!(escape_action(true, false, false, false, false), EscapeAction::CloseHelp);
     }
 
     #[test]
@@ -277,7 +313,7 @@ mod tests {
             for editing in [true, false] {
                 assert_eq!(
                     escape_closes_help(true),
-                    escape_action(true, drawing, editing, false) == EscapeAction::CloseHelp
+                    escape_action(true, drawing, editing, false, false) == EscapeAction::CloseHelp
                 );
             }
         }
@@ -285,18 +321,28 @@ mod tests {
 
     #[test]
     fn escape_keeps_previous_meaning_when_help_is_closed() {
-        assert_eq!(escape_action(false, true, true, false), EscapeAction::CancelPolygon);
-        assert_eq!(escape_action(false, true, false, false), EscapeAction::CancelPolygon);
-        assert_eq!(escape_action(false, false, true, false), EscapeAction::ExitEditMode);
-        assert_eq!(escape_action(false, false, false, false), EscapeAction::Nothing);
+        assert_eq!(escape_action(false, true, true, false, false), EscapeAction::CancelPolygon);
+        assert_eq!(escape_action(false, true, false, false, false), EscapeAction::CancelPolygon);
+        assert_eq!(escape_action(false, false, true, false, false), EscapeAction::ExitEditMode);
+        assert_eq!(escape_action(false, false, false, false, false), EscapeAction::Nothing);
     }
 
     #[test]
     fn escape_cancels_a_rope_in_progress_after_help_and_polygon_drawing() {
-        assert_eq!(escape_action(true, false, false, true), EscapeAction::CloseHelp);
-        assert_eq!(escape_action(false, true, false, true), EscapeAction::CancelRope, "a rope beats a stale polygon");
-        assert_eq!(escape_action(false, false, true, true), EscapeAction::CancelRope, "a rope beats edit mode");
-        assert_eq!(escape_action(false, false, false, true), EscapeAction::CancelRope);
+        assert_eq!(escape_action(true, false, false, true, false), EscapeAction::CloseHelp);
+        assert_eq!(escape_action(false, true, false, true, false), EscapeAction::CancelRope, "a rope beats a stale polygon");
+        assert_eq!(escape_action(false, false, true, true, false), EscapeAction::CancelRope, "a rope beats edit mode");
+        assert_eq!(escape_action(false, false, false, true, false), EscapeAction::CancelRope);
+    }
+
+    #[test]
+    fn escape_clears_the_selection_only_when_it_has_nothing_else_to_do() {
+        assert_eq!(escape_action(false, false, false, false, true), EscapeAction::ClearSelection);
+        assert_eq!(escape_action(true, false, false, false, true), EscapeAction::CloseHelp);
+        assert_eq!(escape_action(false, true, false, false, true), EscapeAction::CancelPolygon);
+        assert_eq!(escape_action(false, false, false, true, true), EscapeAction::CancelRope);
+        assert_eq!(escape_action(false, false, true, false, true), EscapeAction::ExitEditMode);
+        assert_eq!(escape_action(false, false, false, false, false), EscapeAction::Nothing);
     }
 
     #[test]
@@ -321,6 +367,7 @@ mod tests {
                 "Delete / Backspace",
                 "⌘Z",
                 "⇧⌘Z",
+                "⌘A",
                 "F1 / ?",
                 "F5",
                 "R",
@@ -337,11 +384,25 @@ mod tests {
     }
 
     #[test]
+    fn escape_and_select_all_say_what_they_do_to_the_selection() {
+        let c = build_default(None);
+        let escape = c.keyboard.iter().find(|e| e.label == "Escape").expect("Escape is listed");
+        assert!(escape.effect.contains("clear the selection"));
+        let select_all = c.keyboard.iter().find(|e| e.label == "⌘A").expect("⌘A is listed");
+        assert!(select_all.effect.contains("every entity"));
+    }
+
+    #[test]
     fn undo_and_redo_labels_come_from_the_caller() {
-        let c = HelpContent::build(None, "Ctrl+Z", "Shift+Ctrl+Z");
+        let c = HelpContent::build(None, "Ctrl+Z", "Shift+Ctrl+Z", "Ctrl+A", "Ctrl");
         assert!(labels(&c.keyboard).contains(&"Ctrl+Z"));
         assert!(labels(&c.keyboard).contains(&"Shift+Ctrl+Z"));
+        assert!(labels(&c.keyboard).contains(&"Ctrl+A"));
         assert!(!all_text(&c.keyboard).contains('⌘'), "no hard-coded mac symbols");
+        assert!(!all_text(&c.mouse).contains('⌘'), "nor in the mouse section");
+        assert!(!all_text(&c.file).contains('⌘'), "nor in the menus");
+        assert!(all_text(&c.mouse).contains("Shift-click / Ctrl-click — Select tool"));
+        assert!(labels(&c.file).contains(&"Edit → Select All (Ctrl+A)"));
     }
 
     #[test]
@@ -350,6 +411,9 @@ mod tests {
         for needle in [
             "Left click (play mode)",
             "Left click — Select tool",
+            "Shift-click / ⌘-click — Select tool",
+            "Drag on empty canvas — Select tool",
+            "moves the whole selection together",
             "Left click — Delete tool",
             "Left click — polygon tools",
             "Left click — bitmap tools",
@@ -377,6 +441,8 @@ mod tests {
                 "File → Load Level",
                 "File → Save Level",
                 "File → Exit",
+                "Edit → Select All (⌘A)",
+                "Edit → Deselect All",
                 "Level → Generate Level with AI…",
                 "Level → Level Size…",
                 "Level → Blocker Pattern…",

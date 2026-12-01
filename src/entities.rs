@@ -450,6 +450,19 @@ impl Entity {
     }
 }
 
+impl Entity {
+    /// World-space box around the entity, used by the selection box: a bitmap's rect, a
+    /// polygon's vertex bounding box, a rope's resting segment widened by its thickness.
+    pub fn bounds(&self) -> egui::Rect {
+        match self {
+            Entity::Bitmap(b) => egui::Rect::from_min_size(b.pos, b.get_size()),
+            Entity::Polygon(p) => egui::Rect::from_points(&p.points),
+            Entity::Rope(r) => egui::Rect::from_two_pos(r.anchor, r.end())
+                .expand2(Vec2::new(cfg::ROPE_THICKNESS / 2.0, 0.0)),
+        }
+    }
+}
+
 impl DrawableEntity for Entity {
     fn draw(&self, painter: &egui::Painter, scroll_offset: Vec2, is_selected: bool) {
         match self {

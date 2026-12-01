@@ -1,0 +1,106 @@
+schema: comet.native.v4
+name: multi-select
+language: en
+phase: shape
+status: await-user
+state_version: 10
+brief: brief.md
+document_constraints_version: 1
+shape_confirmation_hash: 4529c9b5a7d3b787ddfc59c3498cc7a7844a8ed7b5ab7f9d70cf17b646e04d2f
+spec_changes:
+  - capability: entity-selection
+    operation: create
+    source: specs/entity-selection/spec.md
+workspace:
+  isolation: current
+  change_branch: main
+  target_branch: main
+  finish: null
+loop:
+  stage: await-user
+  goal_cycle: 2
+  iteration: 0
+  attempt: 0
+  retry_epoch: 0
+  failed_iteration_count: 0
+  no_progress_count: 0
+  execution_failure_count: 0
+  previous_unresolved_ids: []
+  next_action: confirm-shape
+acceptance:
+  - id: A1
+    source: brief.md
+    text: "Three coins on the canvas: click coin 1, Shift-click coin 2 → both
+      highlighted; Shift-click coin 1 again → only coin 2 highlighted."
+    result: pending
+    reason: null
+  - id: A2
+    source: brief.md
+    text: Drag from empty canvas across two walls and a rope → a rectangle follows
+      the cursor; on release all three are selected and nothing else is.
+    result: pending
+    reason: null
+  - id: A3
+    source: brief.md
+    text: Press ⌘A → every entity is highlighted; drag one of them 50 px right → all
+      move 50 px right; one ⌘Z puts them all back.
+    result: pending
+    reason: null
+  - id: A4
+    source: brief.md
+    text: With two entities selected, Level → Blocker Pattern… is disabled.
+    result: pending
+    reason: null
+builder_handoff: null
+blockers: []
+verification: null
+history:
+  - goal_cycle: 1
+    iteration: 1
+    attempt: 1
+    outcome: pass
+    unresolved_ids: []
+    summary:
+      text: "All 32 acceptance items are met: Selection set, press-based group drag
+        with one undo step, world-space box selection with 4 px threshold and
+        click suppression, Shift/Cmd toggling, Cmd+A and Edit menu with
+        play/dialog/text-focus guards, Escape clearing, single-polygon pattern
+        gating, index fix-up on delete, selection cleared on
+        undo/redo/load/new/generate, help/README docs. cargo test: 440 unit + 1
+        integration passed."
+      truncated: false
+    completed_at: 2026-10-01T15:33:50.612Z
+  - goal_cycle: 1
+    iteration: 1
+    attempt: 1
+    outcome: recovery
+    unresolved_ids: []
+    summary:
+      text: "User asked to fix risks 1-3: reset Select gesture state when play starts
+        mid-gesture, add a small dead zone so a click wobble does not move/undo,
+        correct the Edit menu disabled hover text for the size dialog."
+      truncated: false
+    completed_at: 2026-10-01T15:42:33.953Z
+  - goal_cycle: 1
+    iteration: 2
+    attempt: 1
+    outcome: recovery
+    unresolved_ids: []
+    summary:
+      text: Native confirmed acceptance criteria changed
+      truncated: false
+    completed_at: 2026-10-01T15:46:59.202Z
+history_overflow:
+  dropped_entries: 0
+  first_dropped_at: null
+  last_dropped_at: null
+  outcome_counts:
+    pass: 0
+    fail: 0
+    blocked: 0
+    execution-error: 0
+    recovery: 0
+verification_result: pending
+verification_report: null
+archived: false
+created_at: 2026-10-01T13:44:26.981Z

@@ -28,6 +28,7 @@ built-in play mode so a level can be tested without leaving the editor.
   endpoint at any OpenAI-compatible server (Ollama, LM Studio, llama.cpp, vLLM) to use a model
   on your own machine instead.
 - **Minimap**: a thumbnail with the current viewport marked. Click or drag on it to jump the view to that part of the level.
+- **Multi-select**: Shift/Cmd-click to add or remove entities, drag a box on empty canvas, or Cmd/Ctrl+A to select everything; drag any selected entity to move the group.
 - **Undo/redo**: Cmd/Ctrl+Z and Shift+Cmd/Ctrl+Z.
 - **In-app help**: press F1 for a window listing every key, gesture, tool and menu item.
 - **Save/load**: a small JSON format describing entity positions and types.
@@ -50,15 +51,18 @@ Press **F1** in the editor for the same reference, generated from the running bu
 | --- | --- |
 | ← → ↑ ↓ | Scroll the canvas. Hold to accelerate; release to glide to a stop. |
 | Enter | Finish the polygon being drawn (needs at least 3 vertices). |
-| Escape | Close the help; otherwise cancel the polygon or leave polygon edit mode. |
+| Escape | Close the help; otherwise cancel the polygon or leave polygon edit mode; otherwise clear the selection. |
 | Delete / Backspace | Remove the selected vertex of the polygon being edited. |
 | Cmd/Ctrl+Z | Undo. |
 | Shift+Cmd/Ctrl+Z | Redo. |
+| Cmd/Ctrl+A | Select every entity (also Edit → Select All; Edit → Deselect All clears). |
 | F1 or ? | Show or hide the help window. |
 
 | Mouse | Effect |
 | --- | --- |
-| Left click, Select tool | Select the entity under the cursor; drag to move it. |
+| Left click, Select tool | Select the entity under the cursor; drag to move it. Dragging an already-selected entity moves the whole selection. |
+| Shift/Cmd-click, Select tool | Add the entity to the selection, or take it out. |
+| Drag on empty canvas, Select tool | Draw a selection box; everything it touches is selected (hold Shift/Cmd to add). |
 | Left click, Delete tool | Remove the entity under the cursor. |
 | Left click, polygon tool | Add a vertex. |
 | Left click, sprite tool | Place the sprite at the cursor. |

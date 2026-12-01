@@ -10,6 +10,7 @@ use egui::{Pos2, Vec2};
 
 use crate::entities::Entity;
 use crate::scroll::ScrollModel;
+use crate::selection::Selection;
 use crate::undo::Snapshot;
 
 /// Everything `File → New Level` resets, gathered in one place so the reset cannot
@@ -26,7 +27,7 @@ pub struct BlankLevel {
     pub level_spawn: Option<Pos2>,
     /// Nor an end.
     pub level_exit: Option<Pos2>,
-    pub selected_entity: Option<usize>,
+    pub selection: Selection,
     pub editing_polygon_entity: Option<usize>,
     pub editing_polygon_point: Option<usize>,
     pub undo_stack: Vec<Snapshot>,
@@ -92,7 +93,7 @@ mod tests {
         assert_eq!(b.level_size, None, "no explicit size");
         assert_eq!(b.background_size, Vec2::ZERO, "no background");
         assert_eq!(b.play_spawn, None, "no spawn point");
-        assert_eq!(b.selected_entity, None, "nothing selected");
+        assert!(b.selection.is_empty(), "nothing selected");
         assert_eq!(b.editing_polygon_entity, None, "no polygon being edited");
         assert_eq!(b.editing_polygon_point, None);
         assert!(b.undo_stack.is_empty() && b.redo_stack.is_empty(), "no history");
